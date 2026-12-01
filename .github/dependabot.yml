@@ -11,3 +11,10 @@ updates:
     ignore:
       - dependency-name: '@deepseek-ai/*'
       - dependency-name: '@xterm/*'
+      # 客户端 bundle 运行期 require 宿主的 React 18 种子模块；宿主 peer 锁
+      # ^18.2.0，上 19 属破坏性变更，须人工把 devDep 与宿主一起改到位，机器人
+      # 不自动开 PR。react 与 react-dom 同进同退，单独 bump 会 ERESOLVE。
+      - dependency-name: 'react'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'react-dom'
+        update-types: ['version-update:semver-major']

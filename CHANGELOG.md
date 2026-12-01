@@ -10,6 +10,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 变更
+
+- dependabot 月度巡检不再自动升级 React 家族（`react`、`react-dom`）的 major：它们运行时来自宿主 React 18 种子模块，跟宿主一起人工升级。
+
+### Changed
+
+- Dependabot no longer proposes major bumps of the React family (`react`, `react-dom`); at runtime they come from the host's React 18 seed modules and are upgraded by hand together with the host.
+
 ## [1.3.0] - 2026-11-25
 
 ### 变更
