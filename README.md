@@ -46,7 +46,7 @@
 
 ```powershell
 # 先停掉正在运行的 DSH（运行中的服务会锁住依赖，装完再起）
-dsh plugin --profile <profile> add "dsh-ssh-tunnel@1.3.0"
+dsh plugin --profile <profile> add "dsh-ssh-tunnel@1.4.0"
 ```
 
 > **提示**：装好后**刷新一下浏览器页面**，「SSH 隧道」入口才会出现在右侧栏——只重启宿主不够，客户端产物是页面加载时取的。

@@ -45,7 +45,7 @@ This repository targets DSH `0.3.0-rc.1`. Check the [CHANGELOG](CHANGELOG.md) fo
 
 ```powershell
 # stop the running DSH first (a live service holds the dependency lock; start it again afterwards)
-dsh plugin --profile <profile> add "dsh-ssh-tunnel@1.3.0"
+dsh plugin --profile <profile> add "dsh-ssh-tunnel@1.4.0"
 ```
 
 > **Note**: After installing, **refresh the browser page** for the "SSH Tunnel" entry to appear in the sidebar — restarting the host alone is not enough, because the client artifact is fetched when the page loads.
