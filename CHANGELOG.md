@@ -12,13 +12,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 更新说明
+
+- 本版本以 DSH `0.3.0-rc.1` 为基线，不再支持旧版 DSH。侧栏管理、健康检查和终端静态资源均依赖宿主 WebServer 提供的所有者身份。
+
+### 新增
+
+- 在 SFTP 中为本地工作区与授权主机设置默认远端目录，支持 POSIX 绝对路径和 Windows 盘符绝对路径。新终端、远端命令和相对 SFTP 路径共用这个起点。`list_hosts` 显示已保存的目录，`exec` 可单次指定 `cwd`。
+
 ### 变更
 
-- dependabot 月度巡检不再自动升级 React 家族（`react`、`react-dom`）的 major：它们运行时来自宿主 React 18 种子模块，跟宿主一起人工升级。
+- 只读和工作区内修改模式下，模型每次执行远端命令、发送终端输入、上传或修改远端文件都需要批准。下载还须符合会话的本机写入范围。侧栏手动操作沿用所有者权限。
+- 切换 DSH 执行主机后仍可调用 `SSHManager`。连接目标由工具参数指定，工作区授权和传输的本地路径不随切换改变。
+- OpenSSH 扫描只解析 `~/.ssh/config`，按主机名（忽略大小写）、端口和用户名跳过已保存的主机及重复项。`scanOpenSsh` 不再返回 `privateKeys`。
+- npm 包不再包含开发和自检脚本，请在源码仓库运行自检。
+
+### 修复
+
+- 插件包内置 SSH 客户端（含上游内嵌的 WebAssembly）并附第三方许可声明。安装本插件无需编译原生扩展，也无需再批准 `ssh2` 或 `cpu-features` 的构建脚本。
+- 侧栏启动时若会话尚未就绪，会自动重试有限次数。
+- DSH 不再把 `SSHManager` 的授权拒绝、连接错误或命令失败记录为成功。失败详情见错误正文，程序化调用需处理异常。
+
+### Upgrade Notes
+
+- This release targets DSH `0.3.0-rc.1` and no longer supports earlier versions. Sidebar management, the health check and static terminal assets require the owner identity supplied by the host WebServer.
+
+### Added
+
+- Set a default remote directory in SFTP for each local workspace and granted host using an absolute POSIX or Windows drive path. New shells, commands and relative SFTP paths share this starting point. `list_hosts` shows the saved directory and `exec` accepts a one-time `cwd` override.
 
 ### Changed
 
-- Dependabot no longer proposes major bumps of the React family (`react`, `react-dom`); at runtime they come from the host's React 18 seed modules and are upgraded by hand together with the host.
+- In read-only and workspace-write modes, each model command, terminal input, upload or remote file change requires approval. Downloads also respect the session's local write policy. Manual sidebar actions retain owner permissions.
+- `SSHManager` remains available after switching DSH execution hosts. Tool arguments select the target; workspace grants and local transfer paths stay unchanged.
+- OpenSSH scans parse only `~/.ssh/config` and skip saved hosts and duplicates by hostname (case-insensitive), port and username. `scanOpenSsh` no longer returns `privateKeys`.
+- The npm package excludes development and test scripts. Run checks from the source checkout.
+
+### Fixed
+
+- The package includes the SSH client with its upstream embedded WebAssembly and third-party notices. Installing this plugin no longer requires compiling native addons or approving build scripts for `ssh2` or `cpu-features`.
+- The sidebar retries a limited number of times if the session is not ready at startup.
+- DSH no longer records `SSHManager` authorization denials, connection errors or failed commands as successes. Diagnostics appear in the error text; programmatic callers should handle exceptions.
 
 ## [1.3.0] - 2026-11-25
 

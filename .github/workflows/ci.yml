@@ -21,10 +21,25 @@ jobs:
 
       # 仓库不入库锁文件，安装走 npm install
       - name: 安装依赖
-        run: npm install --no-audit --no-fund
+        run: npm install --ignore-scripts --no-audit --no-fund
 
       - name: 冒烟测试
         run: npm run check
 
       - name: 发布物清单
         run: npm run test:pack
+
+  shell:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: 终端目录与解释器
+        shell: bash
+        run: node --test scripts/remote-shell-test.mjs

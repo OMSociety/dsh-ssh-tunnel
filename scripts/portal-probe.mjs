@@ -7,13 +7,14 @@
 // smoke tests use for unavailable symlinks — instead of failing on a hard-coded
 // absolute path.
 //
-// Candidates: $DSH_RUNTIME_ROOT, the profile dir ($DSH_PROFILE_DIR or
+// Candidates: $DSH_RUNTIME_ROOT, local dev dependencies, the profile dir ($DSH_PROFILE_DIR or
 // $DSH_HOME/profiles/${DSH_PROFILE:-web}), then the usual global install roots.
 import vm from "node:vm";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 function reactFrom(root) {
 	if (!root) return null;
@@ -39,6 +40,7 @@ const profileDir =
 
 const candidates = [
 	process.env.DSH_RUNTIME_ROOT,
+	fileURLToPath(new URL("../", import.meta.url)),
 	profileDir,
 	"/usr/local/lib/node_modules/@deepseek-ai/dsh",
 	"/usr/lib/node_modules/@deepseek-ai/dsh",
@@ -83,22 +85,9 @@ const mod = loaded.factory(sandbox.require);
 if (typeof mod.apply !== "function" || !Array.isArray(mod.inject)) throw new Error("bad exports");
 if (!mod.inject.includes("slots")) throw new Error("bundle does not declare the slots service");
 
-// Mock cordis ctx. `ctx.inject(deps, cb)` dispatches on the requested dependency
-// names — the bundle asks for ["sidebarRightTabs", "sidebarRight"] and receives an
-// object exposing both `get(name)` and bare properties. `ctx.slots` carries the two
-// pane seats; each register() hands back a disposer, as the real service does.
+// The sidebar registry can appear after activation and can go away independently.
 const captured = {};
-function sidebarServices() {
-	return {
-		get(name) { return this[name]; },
-		sidebarRightTabs: {
-			register(descriptor) { captured.tab = descriptor; return () => {}; },
-		},
-		sidebarRight: {
-			openTab() {},
-		},
-	};
-}
+let mountSidebar;
 const ctx = {
 	locale: null,
 	slots: {
@@ -106,12 +95,25 @@ const ctx = {
 			const off = cb();
 			return typeof off === "function" ? off : () => {};
 		},
-		register(seat, component) { captured[seat.name + ":" + seat.key] = component; return () => {}; },
+		register(seat, component) {
+			const key = seat.name + ":" + seat.key;
+			captured[key] = component;
+			return () => { delete captured[key]; };
+		},
 	},
-	inject(deps, cb) { return cb(sidebarServices()); },
+	inject(deps, cb) {
+		if (deps.join() !== "sidebarRightTabs") throw new Error("unexpected sidebar dependencies");
+		mountSidebar = cb;
+	},
 	effect(fn) { return fn(); },
 };
 mod.apply(ctx);
+if (Object.keys(captured).length) throw new Error("mounted before sidebar activation");
+const unmount = mountSidebar({
+	sidebarRightTabs: {
+		register(descriptor) { captured.tab = descriptor; return () => { delete captured.tab; }; },
+	},
+});
 
 if (!captured.tab) throw new Error("tab type not registered");
 if (captured.tab.kind !== "ssh-tunnel") throw new Error("unexpected tab kind: " + captured.tab.kind);
@@ -140,5 +142,7 @@ for (const marker of ["ssh-t-root", "ssh-t-head"]) {
 	if (!html.includes(marker)) throw new Error("missing sidebar markup: " + marker);
 }
 if (!titleHtml.includes("SSH")) throw new Error("tab title seat rendered no label");
-console.log("probe OK: tab type + both pane seats register, body tree renders, length =", html.length);
+unmount();
+if (Object.keys(captured).length) throw new Error("sidebar registrations leaked on teardown");
+console.log("probe OK: React", React.version, "tab type + both pane seats register, body tree renders, length =", html.length);
 console.log("portal available:", typeof ReactDOM.createPortal === "function");

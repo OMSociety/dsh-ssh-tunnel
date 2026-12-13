@@ -24,23 +24,36 @@ function json(payload, status = 200) {
   })
 }
 
-// 只替换传输层：面板仍按正式 API 契约取数，只读路由之外一律拒绝。
+// 只替换传输层；默认目录的修改仅在当前预览页内存中生效。
 const join = (dir, name) => (dir.endsWith('/') ? dir : dir + '/') + name
 const withPath = (dir, list) => list.map((entry) => ({ ...entry, path: join(dir, entry.name) }))
+const remoteDirs = { [fixture.sessions[0].host_id]: fixture.remotePath }
+const grants = () => ({ ok: true, projectPathKey: fixture.projectPathKey, hostIds: fixture.granted, remoteDirs })
 const routes = {
   getProjectContext: () => ({ ok: true, sessionId: fixture.sessionId, projectPathKey: fixture.projectPathKey }),
   listHosts: () => ({ ok: true, hosts: fixture.hosts }),
-  getGrants: () => ({ ok: true, hostIds: fixture.granted }),
+  getGrants: grants,
+  setRemoteDir: ({ hostId, projectPathKey, path }) => {
+    if (projectPathKey !== fixture.projectPathKey || !fixture.granted.includes(hostId)) return { ok: false, error: 'Invalid preview workspace or host' }
+    if (path === null) delete remoteDirs[hostId]
+    else remoteDirs[hostId] = path
+    return grants()
+  },
   listSessions: () => ({ ok: true, sessions: fixture.sessions }),
   listPrompts: () => ({ ok: true, prompts: [] }),
   localList: () => ({ ok: true, path: fixture.localPath, entries: withPath(fixture.localPath, fixture.local) }),
-  sftpList: () => ({ ok: true, path: fixture.remotePath, entries: withPath(fixture.remotePath, fixture.remote) }),
+  sftpList: ({ sessionId, path }) => {
+    const session = fixture.sessions.find(s => s.session_id === sessionId)
+    const dir = path ?? remoteDirs[session.host_id] ?? '/'
+    const entries = dir === fixture.remotePath ? fixture.remote : dir === '/' ? [{ name: 'srv', isDirectory: true }] : dir === '/srv' ? [{ name: 'app', isDirectory: true }] : []
+    return { ok: true, path: dir, entries: withPath(dir, entries) }
+  },
 }
-window.fetch = async (input) => {
+window.fetch = async (input, init) => {
   const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
   const route = new URL(raw, window.location.href).pathname.replace(/^.*\/dsh-ssh-tunnel\/api\//, '')
   const handler = routes[route]
-  return handler ? json(handler()) : json({ ok: false, error: `预览为只读模式：${route}` }, 405)
+  return handler ? json(handler(JSON.parse(init.body))) : json({ ok: false, error: `预览不支持此操作：${route}` }, 405)
 }
 
 const params = new URLSearchParams(window.location.hash.slice(1))
@@ -161,8 +174,7 @@ function start() {
       if (typeof dispose === 'function') disposers.push(dispose)
     },
     inject(_names, callback) {
-      const services = { sidebarRightTabs: { register: () => () => {} }, sidebarRight: {} }
-      callback({ get: (key) => services[key] })
+      callback({ sidebarRightTabs: { register: () => () => {} } })
     },
     slots: {
       inject(_name, callback) {

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "SSH 隧道",
-    "description": "多机 SSH 工作台：主机库、按项目授权，右侧栏里的终端与双栏 SFTP。"
+    "description": "按工作区授权 SSH 主机，设置默认远端目录，使用交互终端和双栏 SFTP。"
   }
 }

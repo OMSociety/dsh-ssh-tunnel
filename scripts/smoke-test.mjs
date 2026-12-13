@@ -6,11 +6,13 @@
  */
 import { Readable, Writable, PassThrough } from 'node:stream'
 import assert from 'node:assert/strict'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, parse } from 'node:path'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { generateKeyPairSync } from 'node:crypto'
-import { normalizeProjectKey, isPathInsideRoots, constrainToWorkspace, workspaceRoot, workspaceRoots } from '../lib/shared/path.js'
+import { runInNewContext } from 'node:vm'
+import { normalizeProjectKey, isPathInsideRoots, constrainToWorkspace, workspaceRoot, workspaceRoots, checkDownloadTarget } from '../lib/shared/path.js'
+import { remotePathFrom, validateRemoteDir } from '../lib/shared/remote-dir.js'
 import { requireString, stringOrDefault } from '../lib/shared/args.js'
 import {
   hostCredentialConfigured,
@@ -60,7 +62,8 @@ import {
   resolveVendorAsset,
 } from '../lib/shared/vendor.js'
 import ssh2 from 'ssh2'
-const { Server: SshServer, Client } = ssh2
+import Client from '../lib/vendor/ssh2-client.cjs'
+const { Server: SshServer } = ssh2
 
 // Hermetic workspace root for the path guard: point it at a throwaway directory
 // so the suite runs on hosts whose real workspace is not `/workspace` (for
@@ -75,7 +78,9 @@ function makeTempDir(prefix) {
 const WS_ROOT = makeTempDir('dsh-ssh-ws')
 process.env.DSH_SSH_TUNNEL_WORKSPACE_ROOT = WS_ROOT
 process.env.DSH_HOME = makeTempDir('dsh-ssh-home')
-const { createApiHandler, createVendorHandler, inject, stagedDownload, sftpFastPut, transferStreams, assertPromptGrant, terminalInput, sftpReadFile } = await import('../lib/index.js')
+process.env.HOME = process.env.USERPROFILE = process.env.DSH_HOME
+assert.equal(homedir(), process.env.DSH_HOME)
+const { apply, createApiHandler, createVendorHandler, inject, stagedDownload, sftpFastPut, transferStreams, assertPromptGrant, terminalInput, sftpReadFile } = await import('../lib/index.js')
 const wsPath = (...segs) => normalizeProjectKey(join(WS_ROOT, ...segs))
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -136,37 +141,67 @@ test('normalizeProjectKey empty', () => {
   assert.equal(normalizeProjectKey(null), '')
 })
 
-/**
- * The client is a self-contained browser bundle whose helpers are closure-scoped,
- * so these cases evaluate the exact source slice instead of importing it. Keep the
- * slice anchored on the functions' own declarations: if either is renamed the
- * lookup throws and the suite fails loudly rather than silently testing nothing.
- */
-function clientPathHelpers() {
-  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const from = source.indexOf('function splitPath(')
-  const to = source.indexOf('function joinPath(')
-  assert.ok(from !== -1 && to > from, 'client path helpers are locatable in lib/client.js')
-  const declared = source.slice(from, to)
-  const factory = new Function(`${declared}; return { parentOf, canGoUp, compareForm }`)
-  return factory()
-}
+test('remote directory: absolute override, literal relative names and mandatory operands', () => {
+  const base = validateRemoteDir("/work/O'Brien ")
+  assert.equal(remotePathFrom(base, '.'), base)
+  assert.equal(remotePathFrom(base, 'lib/../x '), `${base}/lib/../x `)
+  assert.equal(remotePathFrom('/', 'x'), '/x')
+  assert.equal(remotePathFrom(base, '/elsewhere'), '/elsewhere')
+  assert.equal(remotePathFrom(undefined, 'x'), 'x')
+  for (const bad of [undefined, '', 'relative', '/a\nb', '/a\0b']) assert.throws(() => validateRemoteDir(bad))
+  assert.throws(() => remotePathFrom(base, undefined, 'to_path'), /to_path required/)
+})
+
+test('remote Windows drives are absolute, including when switching drives', () => {
+  const base = validateRemoteDir('D:/Projects')
+  assert.equal(validateRemoteDir('d:\\Project Files\\资料'), 'd:/Project Files/资料')
+  assert.equal(remotePathFrom(base, 'docs\\notes.txt'), 'D:/Projects/docs/notes.txt')
+  assert.equal(remotePathFrom(base, 'E:/elsewhere'), 'E:/elsewhere')
+  assert.equal(remotePathFrom(undefined, 'D:\\'), 'D:/')
+  assert.equal(remotePathFrom(base, '/'), '/')
+  assert.equal(remotePathFrom('/srv', 'a\\b'), '/srv/a\\b')
+  for (const bad of ['C:', 'C:relative', 'C:/a\nb', 'C:/a\0b', '\\relative']) assert.throws(() => validateRemoteDir(bad))
+})
+
+test('downloads intersect transfer roots with current DSH policy including the staging directory', () => {
+  const drive = parse(WS_ROOT).root
+  assert.equal(constrainToWorkspace(drive, { root: drive }), drive)
+  const root = wsPath('allowed')
+  const extra = wsPath('extra')
+  mkdirSync(root)
+  mkdirSync(extra)
+  const policy = { mode: 'workspace-write', workspaceRoot: root, additionalWritableRoots: [extra] }
+  const check = (file, p) => checkDownloadTarget(file, WS_ROOT, p)
+  for (const p of [undefined, { mode: 'read-only' }, { mode: 'workspace-write' }]) assert.throws(() => check('x', p))
+  assert.equal(check('allowed/a/b', policy), join(root, 'a', 'b'))
+  assert.equal(check('extra/file', policy), join(extra, 'file'))
+  for (const path of ['allowed', 'allowed/../x', 'outside/x']) assert.throws(() => check(path, policy))
+  assert.equal(check('outside/x', { mode: 'danger-full-access' }), wsPath('outside/x'))
+  assert.throws(() => check('../x', { mode: 'danger-full-access' }))
+  const link = join(root, 'outside')
+  symlinkSync(WS_ROOT, link, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.throws(() => check(join(link, 'file'), policy), /symlink/)
+})
+
+// Expose the two closure-scoped path helpers only in the in-memory test copy.
+const clientSource = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+let client
+runInNewContext(clientSource.replace('return module.exports;', 'return { ...module.exports, parentOf, canGoUp };'), {
+  window: { __ModuleLoader__: { load({ factory }) { client = factory(() => ({})) } } },
+})
+const { parentOf, canGoUp } = client
 
 test('client parentOf keeps the POSIX leading slash', () => {
-  const { parentOf } = clientPathHelpers()
   assert.equal(parentOf('/srv/app/log'), '/srv/app')
   assert.equal(parentOf('/srv/app'), '/srv')
   assert.equal(parentOf('/srv'), '/')
   assert.equal(parentOf('/'), '/')
   assert.equal(parentOf('/srv/app/'), '/srv', 'trailing separator is ignored')
-  // A relative head would make the host re-join it onto the workspace root.
-  for (const p of ['/srv/app/log', '/srv/app', '/srv']) {
-    assert.ok(parentOf(p).startsWith('/'), `${p} parent stays absolute`)
-  }
 })
 
 test('client parentOf preserves the Windows drive prefix', () => {
-  const { parentOf } = clientPathHelpers()
+  assert.equal(parentOf('D:/Projects'), 'D:/')
+  assert.equal(canGoUp('D:/', 'remote', ''), false)
   assert.equal(parentOf('C:\\Work\\proj\\sub'), 'C:\\Work\\proj')
   assert.equal(parentOf('C:\\Work\\proj'), 'C:\\Work')
   assert.equal(parentOf('C:\\Work'), 'C:\\')
@@ -174,7 +209,6 @@ test('client parentOf preserves the Windows drive prefix', () => {
 })
 
 test('client canGoUp stops at the local workspace root', () => {
-  const { canGoUp } = clientPathHelpers()
   const root = '/srv/app'
   assert.equal(canGoUp(root, 'local', root), false, 'the root itself has no way up')
   assert.equal(canGoUp(`${root}/`, 'local', root), false, 'trailing separator is normalized')
@@ -185,7 +219,6 @@ test('client canGoUp stops at the local workspace root', () => {
 })
 
 test('client canGoUp stops at the filesystem root on both panes', () => {
-  const { canGoUp } = clientPathHelpers()
   assert.equal(canGoUp('/', 'local', '/srv/app'), false, 'POSIX filesystem root')
   assert.equal(canGoUp('/', 'remote', ''), false, 'remote filesystem root')
   assert.equal(canGoUp('/srv', 'remote', ''), true, 'a remote directory below root may go up')
@@ -195,36 +228,15 @@ test('client canGoUp stops at the filesystem root on both panes', () => {
   assert.equal(canGoUp('\\\\SERVER\\share\\dir', 'local', '\\\\server\\share'), true, 'UNC shares fold case like other Win32 paths')
 })
 
-test('client up-button wiring consumes the boundary helpers', () => {
-  // The pane lives inside the bundle's closure, so this case asserts the wiring
-  // itself: upDisabled is bound to canGoUp, disabled/title consume it, and the
-  // hint sits on a wrapper a disabled button cannot swallow.
-  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const from = source.indexOf('function pane(side) {')
-  const to = source.indexOf('}, t("parentDir")),')
-  assert.ok(from !== -1 && to > from, 'the up button wiring is locatable in lib/client.js')
-  const pane = source.slice(from, to)
-  assert.match(pane, /const upDisabled = !canGoUp\(path, side, projectPathKey\);/, 'upDisabled is bound to canGoUp')
-  assert.match(pane, /disabled: upDisabled/, 'the up button consumes upDisabled')
-  assert.match(pane, /title: upDisabled \? t\(isLocal \? "parentAtRoot" : "remoteAtRoot"\) : undefined/, 'the hint picks the pane-specific key')
-  assert.match(pane, /ssh-t-btn-wrap/, 'the hint sits on a wrapper the disabled button cannot swallow')
-  assert.match(source, /\.ssh-t-btn:disabled\{[^}]*pointer-events:none/, 'a disabled button lets the wrapper receive hover')
-})
-
-test('client locale dictionaries stay key-symmetric', () => {
-  const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const keysOf = (name) => {
-    const block = source.match(new RegExp(`\\b${name}\\s*=\\s*\\{([\\s\\S]*?)\\n\\t\\t\\};`))
-    assert.ok(block, `${name} dictionary is locatable`)
-    return [...block[1].matchAll(/^\s+([A-Za-z][A-Za-z0-9]*)\s*:/gm)].map((m) => m[1])
-  }
-  const zh = keysOf('zh')
-  const en = keysOf('en')
-  assert.equal(zh.length, en.length, 'both dictionaries declare the same number of keys')
-  assert.deepEqual([...zh].sort(), [...en].sort(), 'both dictionaries declare the same keys')
-  for (const key of ['parentDir', 'parentAtRoot']) {
-    assert.ok(zh.includes(key) && en.includes(key), `${key} is localized on both sides`)
-  }
+test('client registers matching English and Chinese dictionaries', () => {
+  const dictionaries = {}
+  client.apply({
+    effect: fn => fn(), inject() {},
+    locale: { register(_ns, language, dict) { dictionaries[language] = dict; return () => {} } },
+  })
+  const { zh, en } = dictionaries
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
+  for (const key of ['parentDir', 'parentAtRoot', 'remoteAtRoot']) assert.ok(zh[key] && en[key], key)
 })
 
 test('isPathInsideRoots allows children only', () => {
@@ -248,9 +260,9 @@ test('constrainToWorkspace rejects lexical escape', () => {
 
 // The guard used to know only `/workspace`, so on hosts whose project
 // workspace is a Windows drive path every real local path was rejected and
-// SFTP upload/download never started. The project workspace the host passes at
+// SFTP upload/download never started. The workspace the host passes at
 // call time is now an allowed root (the env override stays allowed too).
-test('constrainToWorkspace accepts the project workspace root', () => {
+test('constrainToWorkspace accepts the workspace root', () => {
   const project = join(realpathSync(WS_ROOT), 'DSH-project')
   mkdirSync(project, { recursive: true })
   const file = join(project, 'upload.txt')
@@ -284,7 +296,7 @@ test('constrainToWorkspace tolerates a missing leaf inside the root', () => {
   assert.equal(constrainToWorkspace(p), p)
 })
 
-test('workspaceRoots lists the project workspace then the override', () => {
+test('workspaceRoots lists the workspace then the override', () => {
   const project = normalizeProjectKey(join(realpathSync(WS_ROOT), 'DSH-project'))
   assert.deepEqual(workspaceRoots(), [normalizeProjectKey(WS_ROOT)])
   assert.deepEqual(workspaceRoots(project), [project, normalizeProjectKey(WS_ROOT)])
@@ -358,58 +370,66 @@ function unparsedRequest(method) {
   }
 }
 
-for (const status of [401, 403]) {
-  test(`http route: API ${status} stops before URL, body and dispatch`, async () => {
-    const events = []
-    const req = unparsedRequest('POST')
-    const res = mockHttpResponse()
-    const ctx = {
-      connection: {
-        requestRejection(request) {
-          assert.equal(request, req)
-          events.push('connection')
-          return status
-        },
-      },
-    }
-    const handler = createApiHandler(ctx, {
-      readBody: async () => events.push('readBody'),
-      dispatch: async () => events.push('dispatch'),
-    })
-    await handler(req, res)
-    assert.equal(res.statusCode, status)
-    assert.equal(res.ended, true)
-    assert.equal(res.body.length, 0)
-    assert.deepEqual(events, ['connection'])
-  })
+const owner = { principal: { kind: 'owner' } }
 
-  test(`http route: vendor ${status} stops before URL, resolution and file read`, async () => {
-    const events = []
-    const req = unparsedRequest('GET')
-    const res = mockHttpResponse()
-    const ctx = {
-      connection: {
-        requestRejection(request) {
-          assert.equal(request, req)
-          events.push('connection')
-          return status
-        },
-      },
+test('mount: explicit SSH target, session workspace and authenticated HTTP prefixes', async () => {
+  const routes = new Map()
+  const tools = new Map()
+  const disposers = []
+  const ctx = {
+    webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
+    sessions: { get: (id) => id === 'fixture' ? { header: { cwd: WS_ROOT } } : undefined },
+    tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+    effect(fn) { disposers.push(fn()) },
+  }
+  try {
+    assert.ok(inject.every(service => service in ctx))
+    apply(ctx)
+    const ssh = tools.get('SSHManager')
+    assert.equal(ssh.host, 'explicit')
+    const exec = { agent: { session: { id: 'fixture' } } }
+    const result = await ssh.execute({ action: 'list_hosts', cwd: '/remote' }, exec)
+    assert.equal(result.isError, false)
+    assert.equal(result.text.split('\n')[0], `workspace: ${normalizeProjectKey(WS_ROOT)}`)
+    await assert.rejects(
+      ssh.execute({ action: 'exec', host_id: 'ungranted', command: 'marker' }, exec),
+      /SSHManager failed: No SSH hosts are associated with the current workspace/,
+    )
+    const api = routes.get('/dsh-ssh-tunnel/api')
+    const vendor = routes.get('/dsh-ssh-tunnel/vendor')
+    for (const route of [api, vendor]) {
+      assert.equal(route.kind, 'prefix')
+      assert.equal(route.auth, 'required')
     }
-    const handler = createVendorHandler(ctx, {
-      resolveAsset: () => events.push('resolveAsset'),
-      readFile: () => events.push('readFile'),
+    const res = mockHttpResponse()
+    await api.handler({
+      method: 'POST', url: `${api.path}/getProjectContext`,
+      async *[Symbol.asyncIterator]() { yield Buffer.from('{"sessionId":"fixture"}') },
+    }, res, owner)
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(JSON.parse(res.body), {
+      sessionId: 'fixture', projectPathKey: normalizeProjectKey(WS_ROOT), hasProject: true,
     })
-    await handler(req, res)
-    assert.equal(res.statusCode, status)
-    assert.equal(res.ended, true)
-    assert.equal(res.body.length, 0)
-    assert.deepEqual(events, ['connection'])
-  })
-}
+    const pending = mockHttpResponse()
+    await api.handler({
+      method: 'POST', url: `${api.path}/getProjectContext`,
+      async *[Symbol.asyncIterator]() { yield Buffer.from('{"sessionId":"not-live","cwd":"/ignored"}') },
+    }, pending, owner)
+    assert.deepEqual(JSON.parse(pending.body), {
+      sessionId: 'not-live', projectPathKey: '', hasProject: false, pending: true,
+    })
+    const asset = mockHttpResponse()
+    await vendor.handler({ method: 'HEAD', url: `${vendor.path}/xterm.js` }, asset, owner)
+    assert.equal(asset.statusCode, 200)
+    assert.equal(asset.ended, true)
+    assert.equal(asset.body.length, 0)
+  } finally {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+  assert.equal(routes.size, 0)
+})
 
-test('http route: allowed API request reaches real body parsing and health dispatch', async () => {
-  assert.ok(inject.includes('connection'))
+test('http route: owner reaches real body parsing and health dispatch', async () => {
   const events = []
   const req = {
     method: 'POST',
@@ -420,41 +440,23 @@ test('http route: allowed API request reaches real body parsing and health dispa
     },
   }
   const res = mockHttpResponse()
-  const ctx = {
-    connection: {
-      requestRejection(request) {
-        assert.equal(request, req)
-        events.push('connection')
-        return undefined
-      },
-    },
-  }
-  await createApiHandler(ctx)(req, res)
+  await createApiHandler({})(req, res, owner)
   assert.equal(res.statusCode, 200)
   assert.equal(res.ended, true)
-  assert.deepEqual(events, ['connection', 'readBody'])
+  assert.deepEqual(events, ['readBody'])
   const payload = JSON.parse(res.body.toString('utf8'))
   assert.equal(payload.ok, true)
   assert.equal(payload.name, 'dsh-ssh-tunnel')
 })
 
-test('http route: allowed vendor request resolves and reads its asset', async () => {
+test('http route: owner can resolve and read a vendor asset', async () => {
   const dir = makeTempDir('dsh-ssh-vendor-route')
   const filePath = join(dir, 'asset.txt')
   writeFileSync(filePath, 'vendor fixture')
   const events = []
   const req = { method: 'GET', url: '/dsh-ssh-tunnel/vendor/xterm.js' }
   const res = mockHttpResponse()
-  const ctx = {
-    connection: {
-      requestRejection(request) {
-        assert.equal(request, req)
-        events.push('connection')
-        return undefined
-      },
-    },
-  }
-  const handler = createVendorHandler(ctx, {
+  const handler = createVendorHandler({}, {
     resolveAsset(name) {
       assert.equal(name, 'xterm.js')
       events.push('resolveAsset')
@@ -466,59 +468,35 @@ test('http route: allowed vendor request resolves and reads its asset', async ()
       return readFileSync(path)
     },
   })
-  await handler(req, res)
+  await handler(req, res, owner)
   assert.equal(res.statusCode, 200)
   assert.equal(res.ended, true)
   assert.equal(res.body.toString('utf8'), 'vendor fixture')
   assert.equal(res.headers['content-type'], 'text/plain; charset=utf-8')
-  assert.deepEqual(events, ['connection', 'resolveAsset', 'readFile'])
+  assert.deepEqual(events, ['resolveAsset', 'readFile'])
 })
 
-test('http route: peer-based host without requestRejection rejects non-owner and missing peer', async () => {
-  for (const peer of [undefined, { principal: { kind: 'guest' } }]) {
+test('http routes: missing identity and non-owner stop before URL, body, dispatch or asset reads', async () => {
+  for (const peer of [undefined, {}, { principal: {} }, { principal: { kind: 'guest' } }]) {
     const events = []
     const apiRes = mockHttpResponse()
-    await createApiHandler({ connection: {} }, {
+    await createApiHandler({}, {
       readBody: async () => events.push('readBody'),
       dispatch: async () => events.push('dispatch'),
     })(unparsedRequest('POST'), apiRes, peer)
-    assert.equal(apiRes.statusCode, 403)
-    assert.deepEqual(JSON.parse(apiRes.body.toString('utf8')), { ok: false, error: 'forbidden' })
-
     const vendorRes = mockHttpResponse()
-    await createVendorHandler({ connection: {} }, {
+    await createVendorHandler({}, {
       resolveAsset: () => events.push('resolveAsset'),
       readFile: () => events.push('readFile'),
     })(unparsedRequest('GET'), vendorRes, peer)
-    assert.equal(vendorRes.statusCode, 403)
+    for (const res of [apiRes, vendorRes]) {
+      assert.equal(res.statusCode, 403)
+      assert.equal(res.ended, true)
+      assert.equal(res.headers['cache-control'], 'no-store')
+      assert.deepEqual(JSON.parse(res.body), { ok: false, error: 'forbidden' })
+    }
     assert.deepEqual(events, [])
   }
-})
-
-test('http route: peer-based host without requestRejection lets an owner reach API and vendor', async () => {
-  const peer = { principal: { kind: 'owner' } }
-  const apiReq = {
-    method: 'POST',
-    url: '/dsh-ssh-tunnel/api/health',
-    async *[Symbol.asyncIterator]() {
-      yield Buffer.from('{}')
-    },
-  }
-  const apiRes = mockHttpResponse()
-  await createApiHandler({ connection: {} })(apiReq, apiRes, peer)
-  assert.equal(apiRes.statusCode, 200)
-  assert.equal(JSON.parse(apiRes.body.toString('utf8')).ok, true)
-
-  const dir = makeTempDir('dsh-ssh-vendor-owner')
-  const filePath = join(dir, 'asset.txt')
-  writeFileSync(filePath, 'vendor fixture')
-  const vendorRes = mockHttpResponse()
-  await createVendorHandler({ connection: {} }, {
-    resolveAsset: () => ({ path: filePath, type: 'text/plain; charset=utf-8' }),
-    readFile: (path) => readFileSync(path),
-  })({ method: 'GET', url: '/dsh-ssh-tunnel/vendor/xterm.js' }, vendorRes, peer)
-  assert.equal(vendorRes.statusCode, 200)
-  assert.equal(vendorRes.body.toString('utf8'), 'vendor fixture')
 })
 
 test('constrainToWorkspace rejects outbound symlink', () => {
@@ -674,7 +652,7 @@ test('kbiUnsupportedError tells the model to switch auth', () => {
 })
 
 /* ------------------------------------------------------------------ *
- * Security regression: revoking a host's project grant must make its  *
+ * Security regression: revoking a host's workspace grant must make its  *
  * established tunnel sessions unusable AND unreconnectable, and revoke *
  * must terminate those sessions (DSH plugin upgrade audit 2026-09-08). *
  * ------------------------------------------------------------------ */
@@ -718,20 +696,14 @@ function liveRec(id, hostId, projectPathKey) {
   }
 }
 
-test('revoked host: requireLiveSession refuses use of established session', () => {
-  const registry = makeRegistry({ isHostAuthorized: () => false })
-  const key = normalizeProjectKey('/workspace/DSH-plugin')
-  registry.sessions.set('s1', liveRec('s1', 'h-sg', key))
-  // Shell / SFTP operations all go through requireLiveSession; a revoked host
-  // must not be usable even though the session object is still live.
-  assert.throws(() => registry.requireLiveSession('s1', key), /not authorized/)
-})
-
-test('granted host: requireLiveSession still allows use', () => {
-  const registry = makeRegistry({ isHostAuthorized: () => true })
+test('requireLiveSession rechecks a grant after revocation', () => {
+  let granted = true
+  const registry = makeRegistry({ isHostAuthorized: () => granted })
   const key = normalizeProjectKey('/workspace/DSH-plugin')
   registry.sessions.set('s1', liveRec('s1', 'h-sg', key))
   assert.equal(registry.requireLiveSession('s1', key).id, 's1')
+  granted = false
+  assert.throws(() => registry.requireLiveSession('s1', key), /not authorized/)
 })
 
 test('revoked host: reconnect refuses to resurrect the session', async () => {
@@ -753,7 +725,7 @@ test('requireLiveSession and closeSession require projectPathKey', () => {
   registry.sessions.set('s1', liveRec('s1', 'h-sg', key))
   assert.throws(() => registry.requireLiveSession('s1'), /projectPathKey required/)
   assert.throws(() => registry.requireLiveSession('s1', ''), /projectPathKey required/)
-  assert.throws(() => registry.requireLiveSession('s1', normalizeProjectKey('/workspace/hk')), /not in this project/)
+  assert.throws(() => registry.requireLiveSession('s1', normalizeProjectKey('/workspace/hk')), /not in this workspace/)
   assert.throws(() => registry.closeSession('s1'), /projectPathKey required/)
   assert.equal(registry.closeSession('s1', key).ok, true)
   assert.equal(registry.sessions.has('s1'), false)
@@ -768,7 +740,7 @@ test('closeSessionsForHost terminates only the revoked host sessions in the proj
   const registry = makeRegistry()
   const keyA = normalizeProjectKey('/workspace/DSH-plugin')
   const keyB = normalizeProjectKey('/workspace/other')
-  registry.sessions.set('a1', liveRec('a1', 'h-sg', keyA)) // revoked host, this project
+  registry.sessions.set('a1', liveRec('a1', 'h-sg', keyA)) // revoked host, this workspace
   registry.sessions.set('b1', liveRec('b1', 'h2', keyA)) // other host, same project
   registry.sessions.set('c1', liveRec('c1', 'h-sg', keyB)) // same host, other project
   const out = registry.closeSessionsForHost(keyA, 'h-sg')
@@ -854,48 +826,14 @@ test('shell buffer: single over-cap write is delivered across bounded pages', as
  * file must not survive a mid-transfer revocation.                     *
  * ------------------------------------------------------------------ */
 
-test('result gate: revoked host denies tool result delivery', () => {
-  assert.throws(
-    () =>
-      assertSessionStillAuthorized(
-        { projectPathKey: '/workspace/DSH-plugin', hostId: 'h-sg' },
-        () => false,
-      ),
-    /not authorized/,
-  )
-})
-
-test('result gate: granted host still delivers tool results', () => {
-  assert.doesNotThrow(() =>
-    assertSessionStillAuthorized({ projectPathKey: '/workspace/DSH-plugin', hostId: 'h-sg' }, () => true),
-  )
-})
-
-test('result gate: custom message replaces the default on denial', () => {
-  assert.throws(
-    () =>
-      assertSessionStillAuthorized(
-        { projectPathKey: '/workspace/DSH-plugin', hostId: 'h-sg' },
-        () => false,
-        'custom denial text',
-      ),
-    /custom denial text/,
-  )
-})
-
-test('result gate: absent predicate is fail-closed', () => {
-  assert.throws(
-    () =>
-      assertSessionStillAuthorized({ projectPathKey: '/workspace/DSH-plugin', hostId: 'h-sg' }, undefined),
-    /predicate required/,
-  )
-})
-
-test('result gate: empty project binding is denied (fail-closed)', () => {
-  assert.throws(
-    () => assertSessionStillAuthorized({ projectPathKey: '', hostId: 'h-sg' }, () => false),
-    /not authorized/,
-  )
+test('result gate: delivery requires a grant for this workspace and host', () => {
+  const session = { projectPathKey: 'project', hostId: 'h-sg' }
+  const granted = (project, host) => project === session.projectPathKey && host === session.hostId
+  assert.doesNotThrow(() => assertSessionStillAuthorized(session, granted))
+  assert.throws(() => assertSessionStillAuthorized({ ...session, projectPathKey: '' }, granted), /not authorized/)
+  assert.throws(() => assertSessionStillAuthorized(session, undefined), /predicate required/)
+  assert.throws(() => assertSessionStillAuthorized(session, () => false), /not authorized/)
+  assert.throws(() => assertSessionStillAuthorized(session, () => false, 'custom denial text'), /custom denial text/)
 })
 
 test('download: failed delivery preserves the previous file', async () => {
@@ -1030,23 +968,11 @@ test('summary projection: every restricted key is detected', () => {
   }
 })
 
-test('host key approval requires the current project grant and endpoint', () => {
+test('host key approval requires the current workspace grant and endpoint', () => {
   const prompt = { projectPathKey: 'project', hostId: 'fixture', host: 'example.invalid', port: 22 }
   assert.doesNotThrow(() => assertPromptGrant(prompt, 'project', prompt, () => true))
   for (const args of [['other', prompt, true], ['project', prompt, false], ['project', { ...prompt, port: 23 }, true]]) {
     assert.throws(() => assertPromptGrant(prompt, args[0], args[1], () => args[2]))
-  }
-})
-
-test('DSH 0.2.2-rc.5 sensitive routes require the admitted browser owner', async () => {
-  const browserPeer = { principal: { kind: 'owner' } }
-  for (const [peer, status] of [[browserPeer, 200], [{ ...browserPeer }, 403], [undefined, 403]]) {
-    let reads = 0
-    const ctx = { connection: { requestRejection() {}, browserPeer, admit: () => ({ peer }) } }
-    const res = mockHttpResponse()
-    await createApiHandler(ctx, { readBody: () => { reads++; return {} }, dispatch: () => ({ ok: true }) })({ method: 'POST', url: '/dsh-ssh-tunnel/api/listHosts' }, res)
-    assert.equal(res.statusCode, status)
-    assert.equal(reads, status === 200 ? 1 : 0)
   }
 })
 
@@ -1084,14 +1010,17 @@ const HOST_KEY_PEM = (() => {
   return privateKey
 })()
 
-async function startSshServer(onExec) {
+async function startSshServer(onExec, onSftp) {
   const server = new SshServer({ hostKeys: [HOST_KEY_PEM] }, (client) => {
+    // The first connect raises a host-key prompt and closes before authentication.
+    client.on('error', error => { if (error.level !== 'handshake' && error.code !== 'ECONNRESET') throw error })
     client.on('authentication', (ctx) => {
       if (ctx.method === 'password' && ctx.username === 'user' && ctx.password === 'pass') ctx.accept()
       else ctx.reject()
     })
     client.on('session', (accept) => {
       const session = accept()
+      if (onSftp) session.on('sftp', acceptSftp => onSftp(acceptSftp()))
       session.on('exec', (acceptExec, rejectExec, info) => onExec(client, acceptExec, info))
     })
   })
@@ -1147,24 +1076,24 @@ async function execFixture(onServerExec, run) {
   }
 }
 
-test('exec: normal exit settles with exitKnown code and both streams', async () => {
+test('exec: non-zero status preserves both streams and the exit code', async () => {
   await execFixture(
     (client, accept) => {
       const stream = accept()
       stream.write('out-ok')
-      stream.stderr.write('err-line')
-      stream.exit(3)
+      stream.stderr.write('command not found')
+      stream.exit(127)
       stream.end()
     },
     async (exec) => {
       const r = await exec('any')
       assert.equal(r.exitKnown, true)
-      assert.equal(r.code, 3)
+      assert.equal(r.code, 127)
       assert.equal(r.signal, null)
       assert.equal(r.connectionDropped, false)
       assert.equal(r.truncated, false)
       assert.equal(r.stdout, 'out-ok')
-      assert.equal(r.stderr, 'err-line')
+      assert.equal(r.stderr, 'command not found')
     },
   )
 })
@@ -1206,23 +1135,6 @@ test('exec: connection cut reports connectionDropped, not exit 0', async () => {
   )
 })
 
-test('exec: command not found settles as exit 127', async () => {
-  await execFixture(
-    (client, accept) => {
-      const stream = accept()
-      stream.stderr.write('command not found')
-      stream.exit(127)
-      stream.end()
-    },
-    async (exec) => {
-      const r = await exec('nope')
-      assert.equal(r.exitKnown, true)
-      assert.equal(r.code, 127)
-      assert.equal(r.stderr, 'command not found')
-    },
-  )
-})
-
 test('exec: UTF-8 split across data events survives (no U+FFFD)', async () => {
   await execFixture(
     (client, accept) => {
@@ -1238,7 +1150,6 @@ test('exec: UTF-8 split across data events survives (no U+FFFD)', async () => {
       assert.equal(r.exitKnown, true)
       assert.equal(r.code, 0)
       assert.equal(r.stdout, '中文测试')
-      assert.ok(!r.stdout.includes('\uFFFD'), 'no replacement characters')
     },
   )
 })
@@ -1274,19 +1185,181 @@ test('exec: cwd is single-quote escaped and echoed; relative cwd rejects', async
     },
     async (exec) => {
       await exec('echo hi', { cwd: "/tmp/it's" })
-      assert.equal(seen[0], "cd -- '/tmp/it'\\''s' && echo hi")
+      assert.equal(seen[0], "cd -- '/tmp/it'\\''s' || exit 1\necho hi")
       const r = await exec('echo hi', { cwd: '/tmp/plain' })
-      assert.equal(seen[1], "cd -- '/tmp/plain' && echo hi")
+      assert.equal(seen[1], "cd -- '/tmp/plain' || exit 1\necho hi")
       assert.equal(r.cwd, '/tmp/plain')
       await assert.rejects(
         () => exec('echo hi', { cwd: 'relative/path' }),
-        /absolute POSIX path/,
+        /absolute POSIX/,
       )
       assert.equal(seen.length, 2, 'relative cwd never dialed the remote')
     },
   )
 })
 
+await Promise.all(pending)
+
+// Run after the other mount test. The plugin owns a single session registry.
+test('exec: owner defaults, model approvals and SFTP use the same live project and host', async () => {
+  const requests = [], commands = [], directories = [], writes = []
+  let ssh, decide = () => 'rejected', mode = 'workspace-write'
+  const server = await startSshServer((_client, accept, info) => {
+    commands.push(info.command)
+    const stream = accept()
+    stream.exit(0)
+    stream.end()
+  }, sftp => {
+    sftp.on('OPENDIR', (id, path) => { directories.push(path); sftp.handle(id, Buffer.from('dir')) })
+    sftp.on('READDIR', id => sftp.status(id, 1))
+    sftp.on('CLOSE', id => sftp.status(id, 0))
+    sftp.on('MKDIR', (id, path) => { writes.push(path); sftp.status(id, 0) })
+    sftp.on('RENAME', (id, from, to) => { writes.push([from, to]); sftp.status(id, 0) })
+    sftp.on('OPEN', (id, path, flags) => {
+      if (flags !== 1) { writes.push(path); return sftp.status(id, 3) }
+      if (path === '/changed/restrict') mode = 'read-only'
+      sftp.handle(id, Buffer.from('file'))
+    })
+    sftp.on('READ', (id, handle, offset) => offset ? sftp.status(id, 1) : sftp.data(id, Buffer.from('replacement')))
+    sftp.on('REMOVE', (id, path) => { writes.push(path); sftp.status(id, 0) })
+  })
+  const disposers = []
+  const agent = { session: { id: 'model', header: { cwd: WS_ROOT } } }
+  const services = {
+    sandboxPolicy: { resolve({ session }) { assert.equal(session, agent.session); return { mode, workspaceRoot: WS_ROOT } } },
+    approval: { request(req) { requests.push(req); return decide() } },
+  }
+  const ctx = {
+    sessions: { get: () => agent.session }, get: key => services[key],
+    webServer: { register: () => () => {} },
+    tools: { register(tool) { ssh = tool; return () => {} } },
+    effect(fn) { disposers.push(fn()) },
+  }
+  const handle = createApiHandler(ctx)
+  async function api(method, fields = {}, expected = 200) {
+    const res = mockHttpResponse()
+    await handle({ method: 'POST', url: `/dsh-ssh-tunnel/api/${method}`,
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ projectPathKey: WS_ROOT, ...fields })) },
+    }, res, owner)
+    const result = JSON.parse(res.body)
+    assert.equal(res.statusCode, expected, `${method}: ${result.error}`)
+    return result
+  }
+  try {
+    apply(ctx)
+    const host = { host: '127.0.0.1', port: server.address().port, username: 'user', authType: 'password', password: 'pass' }
+    const hostId = (await api('saveHost', { host })).host.id
+    assert.deepEqual(await api('scanOpenSsh'), { configs: [] })
+    const sshDir = join(homedir(), '.ssh')
+    mkdirSync(sshDir, { recursive: true })
+    writeFileSync(join(sshDir, 'config'), [
+      `Host saved\n HostName ${host.host}\n Port ${host.port}\n User ${host.username}`,
+      'Host one\n HostName example.invalid\n User demo\n IdentityFile ~/.ssh/placeholder',
+      'Host alias\n HostName EXAMPLE.INVALID\n User demo\n Port 22',
+      'Host two\n HostName example.invalid\n User other',
+    ].join('\n'))
+    const scan = await api('scanOpenSsh')
+    assert.deepEqual(Object.keys(scan), ['configs'])
+    assert.deepEqual(scan.configs.map(c => c.name), ['one', 'two'])
+    assert.equal(scan.configs[0].privateKeyPath, `${homedir()}/.ssh/placeholder`)
+    const alias = { ...host, name: 'other-name' }
+    assert.equal((await api('importScan', { entry: alias })).host.id, hostId)
+    assert.equal((await api('listHosts')).hosts.filter(h => h.port === host.port).length, 1)
+    const other = wsPath('second')
+    const set = (path, projectPathKey = WS_ROOT, status = 200) => api('setRemoteDir', { hostId, path, projectPathKey }, status)
+    const grant = (hostIds, projectPathKey = WS_ROOT) => api('setGrants', { hostIds, projectPathKey })
+    await set('/work', WS_ROOT, 403)
+    await grant([hostId])
+    await grant([hostId], other)
+    await set('/other', other)
+    await set('/work')
+    await set('relative', WS_ROOT, 400)
+    assert.equal((await grant([hostId])).remoteDirs[hostId], '/work')
+    assert.equal((await api('getGrants', { projectPathKey: other })).remoteDirs[hostId], '/other')
+    const { promptId } = await api('connect', { hostId })
+    assert.ok(promptId)
+    const { session } = await api('answerPrompt', { promptId, trustHostKey: true, connectAfter: true })
+    const sessionId = session.session_id
+    const run = (action, args = {}, signal) => ssh.execute({ session_id: sessionId, action, ...args }, { agent, callId: 'fixture', signal })
+    assert.match((await run('list_hosts')).text, /remote_dir="\/work"/)
+    await api('sftpList', { sessionId })
+    await run('sftp_list', { path: 'sub' })
+    await run('sftp_list', { path: '/absolute' })
+    assert.deepEqual(directories, ['/work', '/work/sub', '/absolute'])
+    const browse = path => api('sftpList', { sessionId, path })
+    const opened = await browse('D:/Projects')
+    assert.equal(opened.path, 'D:/Projects')
+    await set(opened.path)
+    assert.equal((await browse()).path, 'D:/Projects')
+    assert.match((await run('list_hosts')).text, /remote_dir="D:\/Projects"/)
+    await run('sftp_list', { path: 'sub' })
+    await browse('D:/Projects/sub')
+    await run('sftp_list', { path: 'E:\\Other' })
+    assert.deepEqual(directories.slice(-3), ['D:/Projects/sub', 'D:/Projects/sub', 'E:/Other'])
+    await set('/work')
+    assert.equal(requests.length, 0)
+    writeFileSync(wsPath('fixture.txt'), 'fixture')
+    const mutations = {
+      exec: { command: 'pwd' }, send_input: { data: 'pwd\n' }, sftp_mkdir: { path: 'new' },
+      sftp_write_text: { path: 'note', content: 'text' }, sftp_delete: { path: 'old' },
+      sftp_rename: { from_path: 'old', to_path: '/new' }, sftp_upload: { local_path: 'fixture.txt', remote_path: 'up' },
+    }
+    for (const [action, args] of Object.entries(mutations)) await assert.rejects(run(action, args), /approval: rejected/)
+    assert.equal(requests.length, Object.keys(mutations).length)
+    assert.ok(requests.every(req => req.agent === agent && req.callId === 'fixture' && req.toolName === 'SSHManager'))
+    assert.match(requests[2].reason, /\/work\/new/)
+    await assert.rejects(run('sftp_rename', { path: 'fallback', from_path: 'old' }), /to_path required/)
+    const approval = services.approval
+    delete services.approval
+    await assert.rejects(run('exec', mutations.exec), /approval unavailable/)
+    services.approval = approval
+    const stop = new AbortController()
+    decide = () => { stop.abort(); return 'allowed-once' }
+    await assert.rejects(run('exec', mutations.exec, stop.signal), { name: 'AbortError' })
+    decide = async () => { await set('/changed'); return 'allowed-once' }
+    await assert.rejects(run('sftp_mkdir', mutations.sftp_mkdir), /target changed/)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(commands, [])
+    decide = () => 'allowed-once'
+    const count = requests.length
+    await run('exec', mutations.exec)
+    await run('exec', { ...mutations.exec, cwd: '/once' })
+    await run('sftp_rename', mutations.sftp_rename)
+    assert.equal(requests.length, count + 3)
+    assert.deepEqual(commands, ["cd -- '/changed' || exit 1\npwd", "cd -- '/once' || exit 1\npwd"])
+    assert.deepEqual(writes, [['/changed/old', '/new']])
+    const download = remote_path => run('sftp_download', { remote_path, local_path: 'fixture.txt' })
+    await assert.rejects(download('restrict'), /writable DSH/)
+    assert.equal(readFileSync(wsPath('fixture.txt'), 'utf8'), 'fixture')
+    assert.ok(!readdirSync(WS_ROOT).some(name => name.startsWith('.ssh-download-')))
+    mode = 'workspace-write'
+    await download('normal')
+    assert.equal(readFileSync(wsPath('fixture.txt'), 'utf8'), 'replacement')
+    mode = 'read-only'
+    decide = () => 'cancelled'
+    await assert.rejects(run('exec', mutations.exec), /approval: cancelled/)
+    await assert.rejects(run('sftp_download', { remote_path: 'x', local_path: 'missing/download' }), /writable DSH/)
+    assert.equal(existsSync(wsPath('missing')), false)
+    await api('sftpMkdir', { sessionId, path: 'manual ' })
+    mode = 'danger-full-access'
+    await set(null)
+    await run('exec', mutations.exec)
+    assert.equal(commands.at(-1), 'pwd')
+    assert.equal(requests.length, count + 4)
+    assert.deepEqual(writes, [['/changed/old', '/new'], '/changed/manual '])
+    mode = 'workspace-write'
+    await set('/restored')
+    decide = async () => { await grant([]); return 'allowed-once' }
+    await assert.rejects(run('exec', mutations.exec), /session not found|not authorized|not running/)
+    assert.equal(commands.length, 3)
+    assert.deepEqual((await grant([hostId])).remoteDirs, {})
+    await api('deleteHost', { id: hostId })
+    assert.deepEqual((await api('getGrants', { projectPathKey: other })).remoteDirs, {})
+  } finally {
+    for (const dispose of disposers.reverse()) dispose()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
 await Promise.all(pending)
 for (const d of tempDirs) {
   try { rmSync(d, { recursive: true, force: true }) } catch {}

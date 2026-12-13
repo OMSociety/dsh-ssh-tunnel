@@ -26,13 +26,24 @@ function inspect(pkg, members) {
   need(pkg.main, 'main')
   need(pkg.icon, 'icon')
   need(pkg.dsh?.bundle?.patch, 'dsh.bundle.patch')
-  for (const file of ['package.json', 'locale/en.json', 'locale/zh.json']) need(file, 'bundle')
+  for (const file of [
+    'package.json', 'locale/en.json', 'locale/zh.json', 'lib/shared/remote-dir.js',
+    'lib/vendor/ssh2-client.cjs', 'THIRD_PARTY_NOTICES.txt',
+  ]) need(file, 'bundle')
   checkExport(pkg.exports)
   for (const entry of pkg.files ?? []) {
     if (!entry.startsWith('!')) need(entry, 'files', true)
   }
   for (const p of paths) {
-    if (/(?:^|\/)(?:node_modules|\.git)\//.test(p)) problems.push(`unexpected member: ${p}`)
+    if (/^scripts\/|(?:^|\/)(?:node_modules|\.git)\/|\.node$/i.test(p)) problems.push(`unexpected member: ${p}`)
+  }
+  for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+    for (const name of ['ssh2', 'cpu-features']) {
+      if (Object.hasOwn(pkg[field] ?? {}, name)) problems.push(`${field}: unexpected ${name}`)
+    }
+  }
+  for (const hook of ['preinstall', 'install', 'postinstall']) {
+    if (Object.hasOwn(pkg.scripts ?? {}, hook)) problems.push(`scripts: unexpected ${hook}`)
   }
   return problems
 }
@@ -55,11 +66,21 @@ if (process.argv.includes('--self-test')) {
     [{ ...pkg, exports: { ...pkg.exports, './fixture': `./${ghost}` } }, members, `exports: missing ${ghost}`],
     [{ ...pkg, files: [...pkg.files, ghost] }, members, `files: missing ${ghost}`],
     [{ ...pkg, files: [...pkg.files, 'fixtures/*.js'] }, members, 'files: missing fixtures/*.js'],
-    [pkg, members.filter(p => p !== 'locale/zh.json'), 'bundle: missing locale/zh.json'],
     [pkg, members.filter(p => p !== 'lib/client.js'), 'exports: missing lib/client.js'],
+    [pkg, [...members, 'scripts/smoke-test.mjs'], 'unexpected member: scripts/smoke-test.mjs'],
+    [pkg, [...members, 'lib/vendor/addon.node'], 'unexpected member: lib/vendor/addon.node'],
   ]
+  for (const file of ['locale/zh.json', 'lib/shared/remote-dir.js', 'lib/vendor/ssh2-client.cjs', 'THIRD_PARTY_NOTICES.txt']) {
+    cases.push([pkg, members.filter(p => p !== file), `bundle: missing ${file}`])
+  }
+  for (const [field, name] of [['dependencies', 'ssh2'], ['optionalDependencies', 'cpu-features'], ['peerDependencies', 'ssh2']]) {
+    cases.push([{ ...pkg, [field]: { ...pkg[field], [name]: '*' } }, members, `${field}: unexpected ${name}`])
+  }
+  for (const hook of ['preinstall', 'install', 'postinstall']) {
+    cases.push([{ ...pkg, scripts: { ...pkg.scripts, [hook]: 'node -v' } }, members, `scripts: unexpected ${hook}`])
+  }
   for (const [manifest, archive, expected] of cases) {
     assert.ok(inspect(manifest, archive).includes(expected), expected)
   }
-  console.log(`[check-pack] ${cases.length} missing-member fixtures rejected`)
+  console.log(`[check-pack] ${cases.length} invalid package fixtures rejected`)
 }

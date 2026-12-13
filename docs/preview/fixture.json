@@ -8,8 +8,8 @@
   ],
   "granted": ["h-build", "h-staging"],
   "sessions": [
-    { "session_id": "s-build", "title": "build-server", "endpoint": "dev@build.example.org:22", "status": "connected", "running": true, "sftpEnabled": true },
-    { "session_id": "s-staging", "title": "staging", "endpoint": "deploy@staging.example.org:22", "status": "connected", "running": true, "sftpEnabled": true }
+    { "session_id": "s-build", "host_id": "h-build", "title": "build-server", "endpoint": "dev@build.example.org:22", "status": "connected", "running": true, "sftpEnabled": true },
+    { "session_id": "s-staging", "host_id": "h-staging", "title": "staging", "endpoint": "deploy@staging.example.org:22", "status": "connected", "running": true, "sftpEnabled": true }
   ],
   "localPath": "/home/dev/workspace",
   "local": [
