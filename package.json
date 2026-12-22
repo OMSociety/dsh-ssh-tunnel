@@ -3,7 +3,7 @@
   "version": "1.4.0",
   "description": "Multi-host SSH tunnel and SSHManager tool for DeepSeek Harness with workspace-scoped grants",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "thirsty5034",
   "repository": {
     "type": "git",
@@ -78,6 +78,7 @@
   },
   "files": [
     "CHANGELOG.md",
+    "NOTICE.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.txt",
     "README.md",
