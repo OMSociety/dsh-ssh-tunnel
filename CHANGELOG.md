@@ -10,15 +10,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.4.1] - 2027-01-02
 
 ### 变更
 
-- 内置 SSH 客户端升级至 `ssh2` 2.0.0，安装时仍无需编译原生扩展。
+- 内置 SSH 客户端升级至 `ssh2` 2.0.0，安装时仍无需编译原生扩展。([#12](https://github.com/OMSociety/dsh-ssh-tunnel/pull/12))
 
 ### Changed
 
-- The bundled SSH client now uses `ssh2` 2.0.0. Installation still requires no native compilation.
+- The bundled SSH client now uses `ssh2` 2.0.0. Installation still requires no native compilation. ([#12](https://github.com/OMSociety/dsh-ssh-tunnel/pull/12))
 
 ## [1.4.0] - 2026-12-13
 
