@@ -89,7 +89,7 @@
     "locale/*.json"
   ],
   "devDependencies": {
-    "ssh2": "1.17.0",
+    "ssh2": "2.0.0",
     "esbuild": "0.28.2",
     "playwright-core": "^1.65.1",
     "react": "^19.3.1",

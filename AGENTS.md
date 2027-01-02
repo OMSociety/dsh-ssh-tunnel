@@ -1,13 +1,13 @@
 # AGENTS.md — dsh-ssh-tunnel Agent 宪法
 
 适用范围：本仓库全部目录。
-最后更新：2026-12-13
+最后更新：2027-01-02
 
 ## 项目概览
 
 - 一句话定位：DeepSeek Harness（DSH）的社区插件——SSH 主机库 + 工作区授权 + 侧栏终端与双栏 SFTP，并通过 `SSHManager` 工具把远端能力暴露给模型。
 - 运行时：Node >= 20、ESM（`"type": "module"`）。浏览器 bundle 与宿主使用的 SSH 客户端（CommonJS，含上游内嵌的 WebAssembly）均随包分发，安装时无需编译原生扩展。
-- 直接运行时依赖仅有 `@xterm/xterm@5.5.0`、`@xterm/addon-fit@0.11.0`。`ssh2@1.17.0` 与 `esbuild@0.28.2` 是精确锁定的开发依赖。
+- 直接运行时依赖仅有 `@xterm/xterm@5.5.0`、`@xterm/addon-fit@0.11.0`。`ssh2@2.0.0` 与 `esbuild@0.28.2` 是精确锁定的开发依赖。
 - 宿主契约以 DSH 0.3.0-rc.1 为准；`engines.dsh: "*"` 仅放开安装版本检查。运行时由宿主提供 React 与 React DOM，开发依赖中的两者须同步对齐宿主，用 `node scripts/portal-probe.mjs` 检查标签注册与渲染。
 - CI 配置见 [.github/workflows/ci.yml](./.github/workflows/ci.yml)：Ubuntu 用 `npm install --ignore-scripts` 安装依赖后检查 SSH 产物、运行完整自检与打包正反例；Windows 和 macOS 只运行不依赖 npm 包的终端目录专项。
 - 文档索引：[README.md](./README.md) 与 [README_en.md](./README_en.md)（逐节对应）、[CHANGELOG.md](./CHANGELOG.md)（中英并列段，Keep a Changelog + SemVer）、[package.json](./package.json)。

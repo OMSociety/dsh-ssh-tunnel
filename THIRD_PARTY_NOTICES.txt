@@ -119,7 +119,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-ssh2@1.17.0 — https://www.npmjs.com/package/ssh2/v/1.17.0
+ssh2@2.0.0 — https://www.npmjs.com/package/ssh2/v/2.0.0
 
 Copyright Brian White. All rights reserved.
 
